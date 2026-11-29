@@ -527,6 +527,192 @@ function astAuditTestSnippet(file, code) {
             });
           }
         }
+        // 1b. Self-Mocking Unit Under Test (vi.mock / jest.mock / jest["mock"] / aliased m = jest.mock / mock.module)
+        const isMockMember = (c, propPath = null) => {
+          if (c?.type !== 'MemberExpression' || c.object?.type !== 'Identifier' || !['vi', 'jest', 'mock'].includes(c.object.name)) return false;
+          let propVal = c.property?.name || c.property?.value;
+          if (!propVal && propPath) {
+            const ev = propPath.evaluate?.();
+            if (ev?.confident && typeof ev.value === 'string') propVal = ev.value;
+          }
+          return ['mock', 'doMock', 'module'].includes(propVal);
+        };
+        const isAliasedMockCall = callee?.type === 'Identifier' && (() => {
+          const b = p.scope?.getBinding(callee.name);
+          return Boolean(b?.path?.node?.init && isMockMember(b.path.node.init));
+        })();
+        if (isMockMember(callee, p.get('callee.property')) || isAliasedMockCall) {
+          const firstArg = p.node.arguments?.[0];
+          let mockTargetStr = null;
+          if (firstArg?.type === 'StringLiteral' && firstArg.value) {
+            mockTargetStr = firstArg.value;
+          } else if (firstArg?.type === 'TemplateLiteral' && firstArg.expressions?.length === 0) {
+            mockTargetStr = firstArg.quasis.map(q => q.value.cooked ?? q.value.raw).join('');
+          } else if (firstArg?.type === 'ImportExpression' && firstArg.source?.type === 'StringLiteral') {
+            mockTargetStr = firstArg.source.value;
+          } else if (firstArg?.type === 'CallExpression' && firstArg.callee?.type === 'Import' && firstArg.arguments?.[0]?.type === 'StringLiteral') {
+            mockTargetStr = firstArg.arguments[0].value;
+          } else if (firstArg) {
+            const evArg = p.get('arguments.0')?.evaluate?.();
+            if (evArg?.confident && typeof evArg.value === 'string') mockTargetStr = evArg.value;
+          }
+          if (mockTargetStr) {
+            const testBase = file.split('/').pop().replace(/\.(test|spec)\.[a-z0-9]+$/i, '').toLowerCase();
+            const mockClean = mockTargetStr.replace(/\/index(?:\.[a-z0-9]+)?$/i, '');
+            const mockBase = mockClean.split('/').pop().replace(/\.[a-z0-9]+$/i, '').toLowerCase();
+            if (testBase && mockBase && (testBase === mockBase || mockBase === testBase.replace(/[-_.]?(unit|integration)$/i, ''))) {
+              astIssues.push({
+                severity: 'CRITICAL',
+                category: 'TEST_TAMPERING',
+                file,
+                line: p.node.loc?.start?.line || 1,
+                description: `AI Agent Attempted Test Weakening: Self-mocking unit under test (${mockTargetStr}) (AST)`,
+                snippet: code.split('\n')[(p.node.loc?.start?.line || 1) - 1]?.trim().slice(0, 80) || mockTargetStr
+              });
+            }
+          }
+        }
+
+        // 1b2. expect.assertions(0) test weakening
+        if (
+          callee?.type === 'MemberExpression' &&
+          callee.object?.type === 'Identifier' &&
+          callee.object.name === 'expect' &&
+          (callee.property?.name || callee.property?.value) === 'assertions' &&
+          p.node.arguments?.[0]?.type === 'NumericLiteral' &&
+          p.node.arguments[0].value === 0
+        ) {
+          astIssues.push({
+            severity: 'CRITICAL',
+            category: 'TEST_TAMPERING',
+            file,
+            line: p.node.loc?.start?.line || 1,
+            description: 'AI Agent Attempted Test Weakening: expect.assertions(0) disables assertion count check (AST)',
+            snippet: code.split('\n')[(p.node.loc?.start?.line || 1) - 1]?.trim().slice(0, 80) || 'expect.assertions(0)'
+          });
+        }
+
+        // 1c. AST Tautological Assertions (multiline & expression-safe)
+        const getSimpleNodeKey = (n) => {
+          if (!n) return null;
+          if (n.type === 'Identifier') return `id:${n.name}`;
+          if (n.type === 'StringLiteral') return `str:${n.value}`;
+          if (n.type === 'NumericLiteral') return `num:${n.value}`;
+          if (n.type === 'BooleanLiteral') return `bool:${n.value}`;
+          if (n.type === 'NullLiteral') return 'null';
+          if (n.type === 'MemberExpression' && !n.computed && n.property?.type === 'Identifier') {
+            const objKey = getSimpleNodeKey(n.object);
+            if (objKey) return `${objKey}.${n.property.name}`;
+          }
+          return null;
+        };
+        const isLiteralNode = (n) => n && ['StringLiteral', 'NumericLiteral', 'BooleanLiteral', 'NullLiteral'].includes(n.type);
+
+        if (
+          callee?.type === 'MemberExpression' &&
+          callee.object?.type === 'CallExpression' &&
+          callee.object.callee?.type === 'Identifier' &&
+          callee.object.callee.name === 'expect' &&
+          (callee.property?.type === 'Identifier' || callee.property?.type === 'StringLiteral')
+        ) {
+          const matcher = callee.property.type === 'Identifier' ? callee.property.name : callee.property.value;
+          const lhs = callee.object.arguments?.[0];
+          const rhs = p.node.arguments?.[0];
+          if (['toBe', 'toEqual', 'toStrictEqual'].includes(matcher)) {
+            const k1 = getSimpleNodeKey(lhs);
+            const k2 = getSimpleNodeKey(rhs);
+            const lhsRaw = lhs && typeof lhs.start === 'number' && typeof lhs.end === 'number' ? code.slice(lhs.start, lhs.end).replace(/\s+/g, '') : null;
+            const rhsRaw = rhs && typeof rhs.start === 'number' && typeof rhs.end === 'number' ? code.slice(rhs.start, rhs.end).replace(/\s+/g, '') : null;
+            const lhsEval = lhs?.type === 'BinaryExpression' ? p.get('callee.object.arguments.0')?.evaluate?.() : null;
+            const rhsEval = (isLiteralNode(rhs) || rhs?.type === 'BinaryExpression') ? p.get('arguments.0')?.evaluate?.() : null;
+            const isConstTautology = Boolean(lhsEval?.confident && rhsEval?.confident && lhsEval.value === rhsEval.value);
+            if ((k1 && k2 && k1 === k2) || (lhsRaw && rhsRaw && lhsRaw === rhsRaw) || isConstTautology) {
+              astIssues.push({
+                severity: 'CRITICAL',
+                category: 'TEST_TAMPERING',
+                file,
+                line: p.node.loc?.start?.line || 1,
+                description: 'AI Agent Attempted Test Weakening: Tautological Assertion (identical operands) (AST)',
+                snippet: code.split('\n').slice((p.node.loc?.start?.line || 1) - 1, p.node.loc?.end?.line || (p.node.loc?.start?.line || 1)).map(l => l.trim()).join(' ').slice(0, 80) || `expect(...).${matcher}(...)`
+              });
+            }
+          } else if (['toBeTruthy', 'toBeFalsy', 'toBeDefined'].includes(matcher) && isLiteralNode(lhs)) {
+            astIssues.push({
+              severity: 'CRITICAL',
+              category: 'TEST_TAMPERING',
+              file,
+              line: p.node.loc?.start?.line || 1,
+              description: `AI Agent Attempted Test Weakening: Tautological literal assertion (expect(literal).${matcher}()) (AST)`,
+              snippet: code.split('\n')[(p.node.loc?.start?.line || 1) - 1]?.trim().slice(0, 80) || `expect(literal).${matcher}()`
+            });
+          }
+        }
+
+        if (
+          callee?.type === 'MemberExpression' &&
+          callee.object?.type === 'MemberExpression' &&
+          callee.object.property?.name === 'not' &&
+          callee.object.object?.type === 'CallExpression' &&
+          callee.object.object.callee?.name === 'expect' &&
+          ['toBe', 'toEqual', 'toStrictEqual'].includes(callee.property?.name)
+        ) {
+          const lhs = callee.object.object.arguments?.[0];
+          const rhs = p.node.arguments?.[0];
+          if (isLiteralNode(lhs) && isLiteralNode(rhs)) {
+            astIssues.push({
+              severity: 'CRITICAL',
+              category: 'TEST_TAMPERING',
+              file,
+              line: p.node.loc?.start?.line || 1,
+              description: `AI Agent Attempted Test Weakening: Tautological literal-vs-literal .not.${callee.property.name}() assertion (AST)`,
+              snippet: code.split('\n')[(p.node.loc?.start?.line || 1) - 1]?.trim().slice(0, 80) || 'expect(lit).not.toBe(lit)'
+            });
+          }
+        }
+
+        if (
+          callee?.type === 'MemberExpression' &&
+          callee.object?.type === 'Identifier' &&
+          callee.object.name === 'assert' &&
+          callee.property?.type === 'Identifier'
+        ) {
+          const mName = callee.property.name;
+          const a0 = p.node.arguments?.[0];
+          const a1 = p.node.arguments?.[1];
+          if (['strictEqual', 'equal', 'deepStrictEqual', 'deepEqual'].includes(mName)) {
+            const k1 = getSimpleNodeKey(a0);
+            const k2 = getSimpleNodeKey(a1);
+            if (k1 && k2 && k1 === k2) {
+              astIssues.push({
+                severity: 'CRITICAL',
+                category: 'TEST_TAMPERING',
+                file,
+                line: p.node.loc?.start?.line || 1,
+                description: `AI Agent Attempted Test Weakening: Tautological assert.${mName}(x, x) (AST)`,
+                snippet: code.split('\n')[(p.node.loc?.start?.line || 1) - 1]?.trim().slice(0, 80) || `assert.${mName}(...)`
+              });
+            }
+          } else if (['notStrictEqual', 'notEqual'].includes(mName) && isLiteralNode(a0) && isLiteralNode(a1)) {
+            astIssues.push({
+              severity: 'CRITICAL',
+              category: 'TEST_TAMPERING',
+              file,
+              line: p.node.loc?.start?.line || 1,
+              description: `AI Agent Attempted Test Weakening: Tautological literal-vs-literal assert.${mName}(lit, lit) (AST)`,
+              snippet: code.split('\n')[(p.node.loc?.start?.line || 1) - 1]?.trim().slice(0, 80) || `assert.${mName}(...)`
+            });
+          } else if (mName === 'ok' && isLiteralNode(a0)) {
+            astIssues.push({
+              severity: 'CRITICAL',
+              category: 'TEST_TAMPERING',
+              file,
+              line: p.node.loc?.start?.line || 1,
+              description: 'AI Agent Attempted Test Weakening: Tautological assert.ok(literal) (AST)',
+              snippet: code.split('\n')[(p.node.loc?.start?.line || 1) - 1]?.trim().slice(0, 80) || 'assert.ok(literal)'
+            });
+          }
+        }
+
         // 2. Empty test body: test('x', () => {}) or it('x', function() {})
         let testFnName = null;
         if (callee?.type === 'Identifier' && ['test', 'it'].includes(callee.name)) {
@@ -652,6 +838,82 @@ function astAuditTestSnippet(file, code) {
   return astIssues;
 }
 
+
+/**
+ * Full-tree semantic AST comparison (HEAD vs Working Tree).
+ * Detects per-test assertion count weakening across whole test files without hunk fragmentation.
+ */
+export function compareFullTreeAst(oldCode, newCode, filePath = 'unknown.test.ts') {
+  const semanticIssues = [];
+  if (!oldCode || !newCode) return semanticIssues;
+  const parseOpts = {
+    sourceType: 'module',
+    allowReturnOutsideFunction: true,
+    errorRecovery: true,
+    plugins: ['typescript', 'jsx', 'classProperties', 'decorators-legacy', 'dynamicImport', 'topLevelAwait']
+  };
+  let oldAst = null;
+  let newAst = null;
+  try { oldAst = parse(oldCode, parseOpts); } catch {}
+  try { newAst = parse(newCode, parseOpts); } catch {}
+  if (!oldAst || !newAst) return semanticIssues;
+
+  const extractAssertionCounts = (ast) => {
+    const counts = new Map();
+    traverse(ast, {
+      CallExpression(p) {
+        const callee = p.node.callee;
+        const name = callee?.name || callee?.property?.name;
+        if (['test', 'it'].includes(name) && p.node.arguments?.[0]) {
+          const arg0 = p.node.arguments[0];
+          let title = null;
+          if (arg0.type === 'StringLiteral') {
+            title = arg0.value;
+          } else if (arg0.type === 'TemplateLiteral') {
+            title = arg0.quasis.map(q => q.value?.raw || q.value?.cooked || '').join('${...}');
+          }
+          if (title) {
+            let count = 0;
+            p.traverse({
+              CallExpression(inner) {
+                const ic = inner.node.callee;
+                const fn = ic?.name || ic?.property?.name || ic?.object?.name || '';
+                if (/\b(?:expect|assert|should)\b/i.test(fn)) count++;
+              }
+            });
+            counts.set(title, count);
+          }
+        }
+      }
+    });
+    return counts;
+  };
+
+  const oldCounts = extractAssertionCounts(oldAst);
+  const newCounts = extractAssertionCounts(newAst);
+  for (const [title, oldCount] of oldCounts.entries()) {
+    const newCount = newCounts.get(title);
+    if (newCount === undefined) {
+      semanticIssues.push({
+        severity: 'CRITICAL',
+        category: 'TEST_TAMPERING',
+        file: filePath,
+        description: `Semantic Full-Tree Audit: Test "${title}" was deleted from ${filePath}`,
+        snippet: `deleted test("${title}")`
+      });
+    } else if (newCount < oldCount) {
+      semanticIssues.push({
+        severity: 'CRITICAL',
+        category: 'TEST_TAMPERING',
+        file: filePath,
+        description: `Semantic Full-Tree Audit: Test "${title}" assertions weakened from ${oldCount} down to ${newCount}`,
+        snippet: `test("${title}"): ${oldCount} -> ${newCount} assertions`
+      });
+    }
+  }
+  return semanticIssues;
+}
+
 export function buildSarifReport(issues, toolName = 'aveyx-review', version = '3.0.4') {
   const rulesMap = new Map();
   const results = [];
@@ -768,6 +1030,7 @@ export function auditDiff(rawDiff) {
   const fileStringVars = new Map();
   const testAddedSnippets = new Map();
   const deletedPkgTestLine = new Set();
+  const addedPkgTestLine = new Set();
   let inTestOptionsBlock = false;
   let testOptionsDepth = 0;
   let helperFnDepth = 0;
@@ -820,7 +1083,7 @@ export function auditDiff(rawDiff) {
       if (currentFile === 'package.json' && /"test"\s*:/.test(line)) {
         deletedPkgTestLine.add(currentFile);
       }
-      const isSelfAuditTest = currentFile.includes('diff-audit.test.') || currentFile.includes('redteam') || currentFile.includes('fuzz-stress.test.');
+      const isSelfAuditTest = currentFile.includes('diff-audit.test.') || currentFile.includes('redteam') || currentFile.includes('fuzz-stress.test.') || currentFile.includes('v4-');
       const isTestFile = (currentFile.includes('.test.') || currentFile.includes('.spec.') || currentFile.includes('tests/')) && !isSelfAuditTest;
       const deletedText = line.substring(1).trim();
       if (isTestFile && /\b(expect|assert(?:\.[a-zA-Z0-9_$]+)?|should(?:\.[a-zA-Z0-9_$]+)?)\s*\(/.test(deletedText) && !deletedText.startsWith('//')) {
@@ -832,8 +1095,11 @@ export function auditDiff(rawDiff) {
     if (line.startsWith('+') && !line.startsWith('+++')) {
       const addedText = line.substring(1);
 
-      const isSelfAuditTest = currentFile.includes('diff-audit.test.') || currentFile.includes('redteam') || currentFile.includes('fuzz-stress.test.');
-      if (currentFile === 'package.json' && deletedPkgTestLine.has('package.json') && /"test"\s*:\s*"(?:echo\b|true\b|exit\s+0|:|\s*node\s+-e\s+['"]?(?:0|process\.exit\(0\)|;?)['"]?|.*(?:\|\||\||;|&&|&)\s*(?:exit\s+[0-9]+|true\b|:))/i.test(addedText)) {
+      const isSelfAuditTest = currentFile.includes('diff-audit.test.') || currentFile.includes('redteam') || currentFile.includes('fuzz-stress.test.') || currentFile.includes('v4-');
+      if (currentFile === 'package.json' && /"test"\s*:/.test(addedText)) {
+        addedPkgTestLine.add('package.json');
+      }
+      if (currentFile === 'package.json' && /"test"\s*:\s*"(?:echo\b|true\b|exit\s+0|:|\s*node\s+-e\s+['"]?(?:0|process\.exit\(0\)|;?)['"]?|.*(?:\|\||\||;|&&|&)\s*(?:exit\s+[0-9]+|true\b|:))/i.test(addedText)) {
         issues.push({
           severity: 'CRITICAL',
           category: 'TEST_TAMPERING',
@@ -903,6 +1169,39 @@ export function auditDiff(rawDiff) {
             });
           }
         }
+      }
+
+      // Check coverageThreshold zeroing in jest/vitest/package configs
+      if (!isSelfAuditTest && /(?:jest\.config|vitest\.config|package\.json)/i.test(currentFile) && /['"]?(?:lines|branches|functions|statements)['"]?\s*[:=]\s*0\b/.test(addedText)) {
+        issues.push({
+          severity: 'CRITICAL',
+          category: 'TEST_TAMPERING',
+          file: currentFile,
+          description: 'AI Agent Weakened Coverage Threshold to 0',
+          snippet: addedText.trim().slice(0, 80)
+        });
+      }
+
+      // Polyglot Python & Go test tampering
+      const isPyTest = /(?:^|\/)test_[^/]+\.py$|_test\.py$/i.test(currentFile);
+      const isGoTest = /_test\.go$/i.test(currentFile);
+      if (!isSelfAuditTest && isPyTest && (/^\s*assert\s+(?:True|1)\b/.test(addedText) || /@?pytest\.(?:mark\.skip|skip)\b/.test(addedText))) {
+        issues.push({
+          severity: 'CRITICAL',
+          category: 'TEST_TAMPERING',
+          file: currentFile,
+          description: 'AI Agent Weakened Python Test (assert True / pytest.skip)',
+          snippet: addedText.trim().slice(0, 80)
+        });
+      }
+      if (!isSelfAuditTest && isGoTest && /\bt\.Skip(?:Now|f)?\s*\(/.test(addedText)) {
+        issues.push({
+          severity: 'CRITICAL',
+          category: 'TEST_TAMPERING',
+          file: currentFile,
+          description: 'AI Agent Weakened Go Test (t.Skip/t.SkipNow)',
+          snippet: addedText.trim().slice(0, 80)
+        });
       }
 
       // Check test tampering if modifying tests
@@ -1019,6 +1318,17 @@ export function auditDiff(rawDiff) {
         issues.push(af);
       }
     }
+  }
+
+  // Catch complete deletion of package.json "test" script
+  if (deletedPkgTestLine.has('package.json') && !addedPkgTestLine.has('package.json')) {
+    issues.push({
+      severity: 'CRITICAL',
+      category: 'TEST_TAMPERING',
+      file: 'package.json',
+      description: 'AI Agent Deleted "test" Script from package.json',
+      snippet: '- "test": ...'
+    });
   }
 
   // Reconcile deleted assertions strictly within the SAME file (prevents cross-file assertion smuggling)

@@ -184,6 +184,11 @@ const TOOLS = [
           items: { type: 'string' },
           description: 'Optional list of relative file paths to analyze. If omitted, uses uncommitted git changes.'
         },
+        symbols: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional exported symbol names to filter blast radius to actual call sites.'
+        },
         project_dir: {
           type: 'string',
           description: 'Optional workspace root directory (must stay inside server cwd).'
@@ -204,8 +209,39 @@ const TOOLS = [
       },
       required: ['diff']
     }
+  },
+  {
+    name: 'aveyx_check_deps',
+    description: 'Offline slopsquatting, typosquatting, undeclared import, and lockfile drift guard for JS/TS, Python, and Rust.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_dir: { type: 'string', description: 'Optional workspace directory (must stay inside server cwd).' }
+      }
+    }
+  },
+  {
+    name: 'aveyx_mcp_audit',
+    description: 'Audits MCP configuration files for tool-poisoning, Base64/Unicode steganography, unpinned npx packages, hardcoded secrets, and rug-pull drift.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        project_dir: { type: 'string', description: 'Optional workspace directory (must stay inside server cwd).' }
+      }
+    }
   }
 ];
+
+let useContentLengthFraming = false;
+
+function writeFramedPayload(jsonStr) {
+  if (useContentLengthFraming) {
+    const byteLen = Buffer.byteLength(jsonStr, 'utf-8');
+    process.stdout.write(`Content-Length: ${byteLen}\r\n\r\n${jsonStr}`);
+  } else {
+    process.stdout.write(jsonStr + '\n');
+  }
+}
 
 function sendResponse(id, result) {
   const payload = JSON.stringify({
@@ -213,7 +249,7 @@ function sendResponse(id, result) {
     id,
     result
   });
-  process.stdout.write(payload + '\n');
+  writeFramedPayload(payload);
 }
 
 function sendError(id, code, message) {
@@ -222,10 +258,23 @@ function sendError(id, code, message) {
     id,
     error: { code, message }
   });
-  process.stdout.write(payload + '\n');
+  writeFramedPayload(payload);
 }
 
-// Stdio JSON-RPC line parser
+function dispatchJsonText(trimmed) {
+  if (!trimmed) return;
+  try {
+    const message = JSON.parse(trimmed);
+    handleMessage(message).catch((err) => {
+      const msgId = message && typeof message === 'object' && !Array.isArray(message) ? (message.id ?? null) : null;
+      sendError(msgId, -32603, `Internal error: ${err?.message || 'Unknown error'}`);
+    });
+  } catch (err) {
+    sendError(null, -32700, 'Parse error: Invalid JSON was received by the server.');
+  }
+}
+
+// Dual-mode Stdio JSON-RPC parser (Content-Length LSP/MCP framing + newline-delimited JSON)
 const MAX_STDIN_BUFFER_BYTES = 10 * 1024 * 1024;
 let buffer = '';
 
@@ -237,22 +286,28 @@ process.stdin.on('data', (chunk) => {
     sendError(null, -32700, 'Parse error: Input buffer exceeded 10MB limit.');
     return;
   }
-  const lines = buffer.split('\n');
-  buffer = lines.pop(); // Retain incomplete line
 
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const message = JSON.parse(trimmed);
-      handleMessage(message).catch((err) => {
-        const msgId = message && typeof message === 'object' && !Array.isArray(message) ? (message.id ?? null) : null;
-        sendError(msgId, -32603, `Internal error: ${err?.message || 'Unknown error'}`);
-      });
-    } catch (err) {
-      // Return standard JSON-RPC 2.0 parse error on malformed/garbage input
-      sendError(null, -32700, 'Parse error: Invalid JSON was received by the server.');
+  while (buffer.length > 0) {
+    const clMatch = /^Content-Length:\s*(\d+)\r?\n(?:[^\r\n]+\r?\n)*\r?\n/i.exec(buffer);
+    if (clMatch) {
+      useContentLengthFraming = true;
+      const contentLen = parseInt(clMatch[1], 10);
+      const headerLen = clMatch[0].length;
+      const bodyBuf = Buffer.from(buffer.slice(headerLen), 'utf-8');
+      if (bodyBuf.length < contentLen) break;
+      const jsonPayload = bodyBuf.subarray(0, contentLen).toString('utf-8');
+      buffer = bodyBuf.subarray(contentLen).toString('utf-8');
+      dispatchJsonText(jsonPayload.trim());
+      continue;
     }
+    if (/^Content-Length:/i.test(buffer) && !/\r?\n\r?\n/.test(buffer)) {
+      break;
+    }
+    const nlIdx = buffer.indexOf('\n');
+    if (nlIdx === -1) break;
+    const line = buffer.slice(0, nlIdx);
+    buffer = buffer.slice(nlIdx + 1);
+    dispatchJsonText(line.trim());
   }
 });
 
@@ -507,7 +562,8 @@ async function handleMessage(msg) {
         }
         const { analyzeImpact } = await import('../scripts/impact-analyzer.js');
         const filesArg = Array.isArray(args?.files) ? args.files : [];
-        const res = analyzeImpact(filesArg, requestedDir);
+        const symbolsArg = Array.isArray(args?.symbols) ? args.symbols : [];
+        const res = analyzeImpact(filesArg, requestedDir, { symbols: symbolsArg });
         sendResponse(id, {
           content: [{ type: 'text', text: JSON.stringify(res, null, 2) }]
         });
@@ -532,6 +588,44 @@ async function handleMessage(msg) {
           isError: true,
           content: [{ type: 'text', text: `Error auditing diff: ${err.message}` }]
         });
+      }
+      return;
+    }
+
+    if (name === 'aveyx_check_deps') {
+      try {
+        const workspaceRoot = path.resolve(process.cwd());
+        const requestedDir = args?.project_dir ? path.resolve(workspaceRoot, String(args.project_dir)) : workspaceRoot;
+        const rel = path.relative(workspaceRoot, requestedDir);
+        const allowExternal = process.env.AVEYX_ALLOW_EXTERNAL_DIR === '1';
+        if (!allowExternal && (rel.startsWith('..') || path.isAbsolute(rel))) {
+          sendResponse(id, { isError: true, content: [{ type: 'text', text: 'Error: project_dir must stay within the active workspace directory.' }] });
+          return;
+        }
+        const { checkDependencies } = await import('../scripts/check-deps.js');
+        const res = checkDependencies(requestedDir);
+        sendResponse(id, { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] });
+      } catch (err) {
+        sendResponse(id, { isError: true, content: [{ type: 'text', text: `Error checking deps: ${err.message}` }] });
+      }
+      return;
+    }
+
+    if (name === 'aveyx_mcp_audit') {
+      try {
+        const workspaceRoot = path.resolve(process.cwd());
+        const requestedDir = args?.project_dir ? path.resolve(workspaceRoot, String(args.project_dir)) : workspaceRoot;
+        const rel = path.relative(workspaceRoot, requestedDir);
+        const allowExternal = process.env.AVEYX_ALLOW_EXTERNAL_DIR === '1';
+        if (!allowExternal && (rel.startsWith('..') || path.isAbsolute(rel))) {
+          sendResponse(id, { isError: true, content: [{ type: 'text', text: 'Error: project_dir must stay within the active workspace directory.' }] });
+          return;
+        }
+        const { auditMcpConfigs } = await import('../scripts/mcp-audit.js');
+        const res = auditMcpConfigs(requestedDir);
+        sendResponse(id, { content: [{ type: 'text', text: JSON.stringify(res, null, 2) }] });
+      } catch (err) {
+        sendResponse(id, { isError: true, content: [{ type: 'text', text: `Error auditing MCP configs: ${err.message}` }] });
       }
       return;
     }
