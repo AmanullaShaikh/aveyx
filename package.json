@@ -75,7 +75,7 @@
     "assets"
   ],
   "dependencies": {
-    "@babel/generator": "^8.1.5",
+    "@babel/generator": "^8.1.8",
     "@babel/parser": "^8.1.6",
     "@babel/traverse": "^8.1.6"
   },
